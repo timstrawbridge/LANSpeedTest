@@ -15,8 +15,8 @@ import (
 )
 
 type ClientConfig struct {
-	ServerAddr string // host:port, e.g. "192.168.1.50:5201"
-	Mode       string // "tcp_up", "tcp_down", "udp_up"
+	ServerAddr string
+	Mode       string
 	Streams    int
 	Duration   time.Duration
 	ChunkKB    int
@@ -35,70 +35,96 @@ type ClientSummary struct {
 	ElapsedMs       int64   `json:"elapsed_ms"`
 }
 
+func stageErr(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("[%s] %w", stage, err)
+}
+
 func RunClient(ctx context.Context, cfg ClientConfig) (ClientSummary, error) {
 	var d net.Dialer
 	ctrlConn, err := d.DialContext(ctx, "tcp", cfg.ServerAddr)
 	if err != nil {
-		return ClientSummary{}, fmt.Errorf("connect control: %w", err)
+		return ClientSummary{}, stageErr("control connect", err)
 	}
 	defer ctrlConn.Close()
 
-	send := func(msg ControlMsg) error {
-		_ = ctrlConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	send := func(stage string, msg ControlMsg) error {
+		if err := ctrlConn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return stageErr(stage, err)
+		}
 		b, err := json.Marshal(msg)
 		if err != nil {
-			return err
+			return stageErr(stage, err)
 		}
 		b = append(b, '\n')
-		_, err = ctrlConn.Write(b)
-		return err
+		if _, err := ctrlConn.Write(b); err != nil {
+			return stageErr(stage, err)
+		}
+		return nil
 	}
 
 	scanner := bufio.NewScanner(ctrlConn)
 	scanner.Buffer(make([]byte, 4096), 64*1024)
 
-	if err := send(ControlMsg{Type: "hello", Proto: ProtoVersion}); err != nil {
-		return ClientSummary{}, fmt.Errorf("send hello: %w", err)
+	readCtrl := func(stage string) ([]byte, error) {
+		if err := ctrlConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return nil, stageErr(stage, err)
+		}
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return nil, stageErr(stage, err)
+			}
+			return nil, stageErr(stage, errors.New("unexpected EOF from server"))
+		}
+		return scanner.Bytes(), nil
 	}
-	if !scanner.Scan() {
-		return ClientSummary{}, errors.New("no welcome from server")
+
+	if err := send("control write (hello)", ControlMsg{Type: "hello", Proto: ProtoVersion}); err != nil {
+		return ClientSummary{}, err
+	}
+	welcomeRaw, err := readCtrl("control read (welcome)")
+	if err != nil {
+		return ClientSummary{}, err
 	}
 	var welcome ControlMsg
-	if err := json.Unmarshal(scanner.Bytes(), &welcome); err != nil {
-		return ClientSummary{}, fmt.Errorf("decode welcome: %w", err)
+	if err := json.Unmarshal(welcomeRaw, &welcome); err != nil {
+		return ClientSummary{}, stageErr("control read (welcome)", err)
 	}
 	if welcome.Type == "error" {
-		return ClientSummary{}, errors.New(welcome.Error)
+		return ClientSummary{}, stageErr("control handshake", errors.New(welcome.Error))
 	}
 
 	streams := clamp(cfg.Streams, 1, 64)
 	chunkKB := clamp(cfg.ChunkKB, 1, 4096)
 	durMs := max(int(cfg.Duration.Milliseconds()), 100)
 
-	if err := send(ControlMsg{
+	if err := send("control write (start)", ControlMsg{
 		Type:       "start",
 		Mode:       cfg.Mode,
 		Streams:    streams,
 		DurationMs: durMs,
 		ChunkKB:    chunkKB,
 	}); err != nil {
-		return ClientSummary{}, fmt.Errorf("send start: %w", err)
+		return ClientSummary{}, err
 	}
 
-	if !scanner.Scan() {
-		return ClientSummary{}, errors.New("no ready response from server")
+	readyRaw, err := readCtrl("control read (ready)")
+	if err != nil {
+		return ClientSummary{}, err
 	}
 	var ready ControlMsg
-	if err := json.Unmarshal(scanner.Bytes(), &ready); err != nil {
-		return ClientSummary{}, fmt.Errorf("decode ready: %w", err)
+	if err := json.Unmarshal(readyRaw, &ready); err != nil {
+		return ClientSummary{}, stageErr("control read (ready)", err)
 	}
 	if ready.Type == "error" {
-		return ClientSummary{}, errors.New(ready.Error)
+		return ClientSummary{}, stageErr("control start", errors.New(ready.Error))
 	}
 
 	host, _, err := net.SplitHostPort(cfg.ServerAddr)
 	if err != nil {
-		return ClientSummary{}, fmt.Errorf("parse server addr: %w", err)
+		return ClientSummary{}, stageErr("control address parse", err)
 	}
 	dataAddr := net.JoinHostPort(host, strconv.Itoa(ready.DataPort))
 
@@ -114,21 +140,22 @@ func RunClient(ctx context.Context, cfg ClientConfig) (ClientSummary, error) {
 	case "udp_up":
 		clientBytes, elapsed, err = runUDPClientUpload(ctx, dataAddr, ready.SessionTag, time.Duration(durMs)*time.Millisecond, chunkKB*1024)
 	default:
-		return ClientSummary{}, fmt.Errorf("unsupported mode: %s", cfg.Mode)
+		return ClientSummary{}, stageErr("client config", fmt.Errorf("unsupported mode: %s", cfg.Mode))
 	}
 	if err != nil {
 		return ClientSummary{}, err
 	}
 
-	if !scanner.Scan() {
-		return ClientSummary{}, errors.New("missing server stats")
+	statsRaw, err := readCtrl("control read (stats)")
+	if err != nil {
+		return ClientSummary{}, err
 	}
 	var stats ControlMsg
-	if err := json.Unmarshal(scanner.Bytes(), &stats); err != nil {
-		return ClientSummary{}, fmt.Errorf("decode stats: %w", err)
+	if err := json.Unmarshal(statsRaw, &stats); err != nil {
+		return ClientSummary{}, stageErr("control read (stats)", err)
 	}
 	if stats.Type == "error" {
-		return ClientSummary{}, errors.New(stats.Error)
+		return ClientSummary{}, stageErr("server session", errors.New(stats.Error))
 	}
 
 	serverElapsed := time.Duration(stats.ElapsedMs) * time.Millisecond
@@ -166,7 +193,9 @@ func runTCPClientUpload(ctx context.Context, addr string, streams int, duration 
 			var d net.Dialer
 			c, err := d.DialContext(testCtx, "tcp", addr)
 			if err != nil {
-				errCh <- err
+				if testCtx.Err() == nil {
+					errCh <- stageErr("data port dial", err)
+				}
 				return
 			}
 			defer c.Close()
@@ -182,7 +211,7 @@ func runTCPClientUpload(ctx context.Context, addr string, streams int, duration 
 				}
 				if err != nil {
 					if testCtx.Err() == nil {
-						errCh <- err
+						errCh <- stageErr("data write", err)
 					}
 					return
 				}
@@ -211,7 +240,9 @@ func runTCPClientDownload(ctx context.Context, addr string, streams int, duratio
 			var d net.Dialer
 			c, err := d.DialContext(testCtx, "tcp", addr)
 			if err != nil {
-				errCh <- err
+				if testCtx.Err() == nil {
+					errCh <- stageErr("data port dial", err)
+				}
 				return
 			}
 			defer c.Close()
@@ -227,7 +258,7 @@ func runTCPClientDownload(ctx context.Context, addr string, streams int, duratio
 				}
 				if err != nil {
 					if !errors.Is(err, io.EOF) && testCtx.Err() == nil {
-						errCh <- err
+						errCh <- stageErr("data read", err)
 					}
 					return
 				}
@@ -247,7 +278,10 @@ func runUDPClientUpload(ctx context.Context, addr string, sessionTag uint64, dur
 	var d net.Dialer
 	c, err := d.DialContext(testCtx, "udp", addr)
 	if err != nil {
-		return 0, 0, fmt.Errorf("dial udp: %w", err)
+		if testCtx.Err() != nil {
+			return 0, 0, nil
+		}
+		return 0, 0, stageErr("data port dial", err)
 	}
 	defer c.Close()
 
@@ -289,11 +323,10 @@ func runUDPClientUpload(ctx context.Context, addr string, sessionTag uint64, dur
 				break
 			}
 			var ne net.Error
-			// UDP send buffers on fast links can temporarily report transient errors under burst load.
 			if errors.As(err, &ne) && ne.Temporary() {
 				continue
 			}
-			return sentBytes, time.Since(start), err
+			return sentBytes, time.Since(start), stageErr("data write", err)
 		}
 	}
 
