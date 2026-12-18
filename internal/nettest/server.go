@@ -24,7 +24,7 @@ func (s *Server) Run(ctx context.Context) error {
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", s.ListenAddr)
 	if err != nil {
-		return fmt.Errorf("listen control: %w", err)
+		return fmt.Errorf("[control listen] %w", err)
 	}
 	defer ln.Close()
 
@@ -44,7 +44,7 @@ func (s *Server) Run(ctx context.Context) error {
 			if errors.As(err, &ne) && ne.Temporary() {
 				continue
 			}
-			return fmt.Errorf("accept control: %w", err)
+			return fmt.Errorf("[control accept] %w", err)
 		}
 
 		wg.Add(1)
@@ -68,11 +68,13 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		raw, err := json.Marshal(msg)
 		if err != nil {
-			return err
+			return fmt.Errorf("[control write] %w", err)
 		}
 		raw = append(raw, '\n')
-		_, err = conn.Write(raw)
-		return err
+		if _, err = conn.Write(raw); err != nil {
+			return fmt.Errorf("[control write] %w", err)
+		}
+		return nil
 	}
 
 	scanner := bufio.NewScanner(conn)
@@ -86,14 +88,14 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn) {
 
 		var req ControlMsg
 		if err := json.Unmarshal(line, &req); err != nil {
-			_ = send(ControlMsg{Type: "error", Error: "invalid json"})
+			_ = send(ControlMsg{Type: "error", Error: "[control read] invalid json"})
 			continue
 		}
 
 		switch req.Type {
 		case "hello":
 			if req.Proto != ProtoVersion {
-				_ = send(ControlMsg{Type: "error", Error: "unsupported protocol version"})
+				_ = send(ControlMsg{Type: "error", Error: "[control handshake] unsupported protocol version"})
 				return
 			}
 			_ = send(ControlMsg{Type: "welcome", Proto: ProtoVersion})
@@ -114,7 +116,7 @@ func (s *Server) runSession(ctx context.Context, req ControlMsg, send func(Contr
 
 	sessionID, sessionTag, err := newSessionIDs()
 	if err != nil {
-		_ = send(ControlMsg{Type: "error", Error: "session id generation failed"})
+		_ = send(ControlMsg{Type: "error", Error: "[session init] session id generation failed"})
 		return
 	}
 
@@ -124,7 +126,7 @@ func (s *Server) runSession(ctx context.Context, req ControlMsg, send func(Contr
 	case "udp_up":
 		s.runUDPUploadSession(ctx, sessionID, sessionTag, duration, chunkSize, send)
 	default:
-		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: "unsupported mode"})
+		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: "[session init] unsupported mode"})
 	}
 }
 
@@ -140,7 +142,7 @@ func (s *Server) runTCPSession(
 	lc := net.ListenConfig{}
 	dataLn, err := lc.Listen(ctx, "tcp", ":0")
 	if err != nil {
-		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: "failed to open tcp data port"})
+		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: fmt.Sprintf("[data port listen] %v", err)})
 		return
 	}
 	defer dataLn.Close()
@@ -154,8 +156,13 @@ func (s *Server) runTCPSession(
 		return
 	}
 
-	sessCtx, cancel := context.WithTimeout(ctx, duration+5*time.Second)
+	sessCtx, cancel := context.WithTimeout(ctx, duration+10*time.Second)
 	defer cancel()
+
+	// Single session-wide accept deadline so slower stream handshakes do not race.
+	if tcpLn, ok := dataLn.(*net.TCPListener); ok {
+		_ = tcpLn.SetDeadline(time.Now().Add(10 * time.Second))
+	}
 
 	go func() {
 		<-sessCtx.Done()
@@ -164,6 +171,19 @@ func (s *Server) runTCPSession(
 
 	var totalBytes atomic.Uint64
 	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstStageErr string
+	recordErr := func(stage string, err error) {
+		if err == nil || sessCtx.Err() != nil {
+			return
+		}
+		errMu.Lock()
+		if firstStageErr == "" {
+			firstStageErr = fmt.Sprintf("[%s] %v", stage, err)
+		}
+		errMu.Unlock()
+	}
+
 	start := time.Now()
 
 	for i := 0; i < streams; i++ {
@@ -171,11 +191,9 @@ func (s *Server) runTCPSession(
 		go func() {
 			defer wg.Done()
 
-			if tcpLn, ok := dataLn.(*net.TCPListener); ok {
-				_ = tcpLn.SetDeadline(time.Now().Add(3 * time.Second))
-			}
 			c, err := dataLn.Accept()
 			if err != nil {
+				recordErr("data port accept", err)
 				return
 			}
 			defer c.Close()
@@ -192,8 +210,8 @@ func (s *Server) runTCPSession(
 						totalBytes.Add(uint64(n))
 					}
 					if err != nil {
-						if !errors.Is(err, io.EOF) && sessCtx.Err() == nil {
-							return
+						if !errors.Is(err, io.EOF) {
+							recordErr("data read", err)
 						}
 						return
 					}
@@ -205,6 +223,7 @@ func (s *Server) runTCPSession(
 						totalBytes.Add(uint64(n))
 					}
 					if err != nil {
+						recordErr("data write", err)
 						return
 					}
 				}
@@ -215,13 +234,17 @@ func (s *Server) runTCPSession(
 	wg.Wait()
 	elapsed := time.Since(start)
 
-	_ = send(ControlMsg{
+	msg := ControlMsg{
 		Type:      "stats",
 		SessionID: sessionID,
 		Mode:      mode,
 		Bytes:     totalBytes.Load(),
 		ElapsedMs: elapsed.Milliseconds(),
-	})
+	}
+	if firstStageErr != "" {
+		msg.Error = firstStageErr
+	}
+	_ = send(msg)
 }
 
 func (s *Server) runUDPUploadSession(
@@ -235,7 +258,7 @@ func (s *Server) runUDPUploadSession(
 	lc := net.ListenConfig{}
 	pc, err := lc.ListenPacket(ctx, "udp", ":0")
 	if err != nil {
-		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: "failed to open udp data port"})
+		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: fmt.Sprintf("[data port listen] %v", err)})
 		return
 	}
 	defer pc.Close()
@@ -285,7 +308,7 @@ func (s *Server) runUDPUploadSession(
 			if testCtx.Err() != nil {
 				break
 			}
-			_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: err.Error()})
+			_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: fmt.Sprintf("[data read] %v", err)})
 			return
 		}
 
