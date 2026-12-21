@@ -18,6 +18,7 @@ import (
 
 type Server struct {
 	ListenAddr string
+	DataPort   int
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -56,6 +57,13 @@ func (s *Server) Run(ctx context.Context) error {
 
 	wg.Wait()
 	return nil
+}
+
+func dataListenAddr(port int) string {
+	if port <= 0 {
+		return ":0"
+	}
+	return fmt.Sprintf(":%d", port)
 }
 
 func (s *Server) handleControl(ctx context.Context, conn net.Conn) {
@@ -140,7 +148,7 @@ func (s *Server) runTCPSession(
 	send func(ControlMsg) error,
 ) {
 	lc := net.ListenConfig{}
-	dataLn, err := lc.Listen(ctx, "tcp", ":0")
+	dataLn, err := lc.Listen(ctx, "tcp", dataListenAddr(s.DataPort))
 	if err != nil {
 		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: fmt.Sprintf("[data port listen] %v", err)})
 		return
@@ -256,7 +264,7 @@ func (s *Server) runUDPUploadSession(
 	send func(ControlMsg) error,
 ) {
 	lc := net.ListenConfig{}
-	pc, err := lc.ListenPacket(ctx, "udp", ":0")
+	pc, err := lc.ListenPacket(ctx, "udp", dataListenAddr(s.DataPort))
 	if err != nil {
 		_ = send(ControlMsg{Type: "error", SessionID: sessionID, Error: fmt.Sprintf("[data port listen] %v", err)})
 		return

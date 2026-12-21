@@ -21,13 +21,14 @@ func main() {
 	duration := flag.Duration("duration", 5*time.Second, "test duration")
 	chunkKB := flag.Int("chunk-kb", 128, "buffer/packet size in KiB")
 	asJSON := flag.Bool("json", false, "output client result as JSON")
+	dataPort := flag.Int("data-port", 0, "fixed server data port (0 for ephemeral)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if *serverMode {
-		srv := &nettest.Server{ListenAddr: *listenAddr}
+		srv := &nettest.Server{ListenAddr: *listenAddr, DataPort: *dataPort}
 		fmt.Printf("Listening for control connections on %s...\n", *listenAddr)
 		if err := srv.Run(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
