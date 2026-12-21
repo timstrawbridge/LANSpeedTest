@@ -21,7 +21,7 @@ lanspeedtest/
 The software works on Linux, Mac and Windows 64-bit.
 
 ### Starting the Server
-``` ./lanspeedtest --server --listen :5201 ```
+``` ./lanspeedtest --server --listen :5201 --data-port 5202 ```
 
 
 ### Client setup
