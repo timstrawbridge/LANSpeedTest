@@ -19,6 +19,15 @@ import (
 type Server struct {
 	ListenAddr string
 	DataPort   int
+
+	sessionMu sync.Mutex
+}
+
+func dataListenAddr(port int) string {
+	if port <= 0 {
+		return ":0"
+	}
+	return fmt.Sprintf(":%d", port)
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -57,13 +66,6 @@ func (s *Server) Run(ctx context.Context) error {
 
 	wg.Wait()
 	return nil
-}
-
-func dataListenAddr(port int) string {
-	if port <= 0 {
-		return ":0"
-	}
-	return fmt.Sprintf(":%d", port)
 }
 
 func (s *Server) handleControl(ctx context.Context, conn net.Conn) {
@@ -115,6 +117,12 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn) {
 }
 
 func (s *Server) runSession(ctx context.Context, req ControlMsg, send func(ControlMsg) error) {
+	if !s.sessionMu.TryLock() {
+		_ = send(ControlMsg{Type: "error", Error: "[session busy] another test is already running"})
+		return
+	}
+	defer s.sessionMu.Unlock()
+
 	streams := clamp(req.Streams, 1, 64)
 	durMs := clamp(req.DurationMs, 100, 300_000)
 	chunkKB := clamp(req.ChunkKB, 1, 4096)
